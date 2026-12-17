@@ -8,7 +8,9 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from abc import ABC, abstractmethod
+from concurrent.futures import Executor, ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 from typing import List, Optional, Tuple
@@ -18,6 +20,8 @@ import html2text
 import markdown
 import requests
 from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from datetime import datetime
 from tqdm import tqdm
 from xml.etree import ElementTree as ET
@@ -35,11 +39,24 @@ from selenium.common.exceptions import SessionNotCreatedException, TimeoutExcept
 USE_PREMIUM: bool = True
 BASE_SUBSTACK_URL: str = "https://niallferguson.substack.com/"
 BASE_MD_DIR: str = "substack_md_files"
-BASE_HTML_DIR: str = "substack_html_pages"
-BASE_IMAGE_DIR: str = "substack_images"
-HTML_TEMPLATE: str = "author_template.html"
+ASSET_DIR_NAME: str = "assets"
+PROJECT_DIR: Path = Path(__file__).resolve().parent
+HTML_TEMPLATE: Path = PROJECT_DIR / "author_template.html"
+VIEWER_FILES: Tuple[str, ...] = (
+    "assets/css/style.css",
+    "assets/css/essay-styles.css",
+    "assets/js/populate-essays.js",
+)
 JSON_DATA_DIR: str = "data"
 NUM_POSTS_TO_SCRAPE: int = 0
+DOWNLOAD_TIMEOUT: int = 30
+DOWNLOAD_RETRIES: int = 3
+DEFAULT_DOWNLOAD_WORKERS: int = 8
+
+IMAGE_LINK_PATTERN = re.compile(r'(!\[[^\]]*\]\()(https?://[^\s)]+)(\))')
+VIDEO_LINK_PATTERN = re.compile(
+    r'(\[Video\]\()(https?://[^\s)]+/api/v1/video/upload/([\w-]+)/src)(\))'
+)
 
 
 def resolve_image_url(url: str) -> str:
@@ -70,11 +87,13 @@ def clean_linked_images(md_content: str) -> str:
 
 
 def count_images_in_markdown(md_content: str) -> int:
-    """Count number of image references in markdown content."""
-    cleaned_content = clean_linked_images(md_content)
-    pattern = r'!\[.*?\]\((.*?)\)'
-    matches = re.findall(pattern, cleaned_content)
-    return len(matches)
+    """Count the distinct remote images in markdown content."""
+    return len({asset_filename(m.group(2)) for m in IMAGE_LINK_PATTERN.finditer(clean_linked_images(md_content))})
+
+
+def count_videos_in_markdown(md_content: str) -> int:
+    """Count Substack video links in markdown content."""
+    return len(VIDEO_LINK_PATTERN.findall(md_content))
 
 
 def is_post_url(url: str) -> bool:
@@ -94,63 +113,196 @@ def get_post_slug(url: str) -> str:
     return match.group(1) if match else 'unknown_post'
 
 
-def sanitize_image_filename(url: str) -> str:
-    """Create a safe filename from an image URL."""
+def asset_filename(url: str) -> str:
+    """Create a safe local filename that is unique to the source URL.
+
+    Different URLs often share a name (every YouTube thumbnail is
+    hqdefault.jpg), so the name is prefixed with a hash of the URL.
+    """
     url = resolve_image_url(url)
-    filename = url.split("/")[-1]
-    filename = filename.split("?")[0]
-    filename = re.sub(r'[<>:"/\\|?*]', '', filename)
-
-    if len(filename) > 100 or not filename:
-        hash_object = hashlib.md5(url.encode())
-        ext = mimetypes.guess_extension(
-            requests.head(url).headers.get('content-type', '')
-        ) or '.jpg'
-        filename = f"{hash_object.hexdigest()}{ext}"
-
-    return filename
+    name = unquote(urlparse(url).path).rsplit("/", 1)[-1]
+    name = re.sub(r'[^A-Za-z0-9._-]', '', name)[-80:]
+    digest = hashlib.sha1(url.encode()).hexdigest()[:12]
+    return f"{digest}-{name}" if name else digest
 
 
-def download_image(url: str, save_path: Path, pbar=None) -> Optional[str]:
-    """Download image from URL and save to path."""
-    try:
-        response = requests.get(url, stream=True)
-        if response.status_code == 200:
-            save_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(save_path, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
-            if pbar:
-                pbar.update(1)
-            return str(save_path)
-    except Exception as e:
-        msg = f"Error downloading image {url}: {str(e)}"
-        if pbar:
-            pbar.write(msg)
-        else:
-            print(msg)
+def new_download_session() -> requests.Session:
+    """Session that retries dropped connections, rate limits and server errors.
+
+    requests does not retry by default, so one dropped connection would lose
+    the asset for the whole run. Missing files (403, 404) still fail at once.
+    """
+    retry = Retry(
+        total=DOWNLOAD_RETRIES,
+        connect=DOWNLOAD_RETRIES,
+        read=DOWNLOAD_RETRIES,
+        status_forcelist=(429, 500, 502, 503, 504),
+        backoff_factor=0.5,
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session = requests.Session()
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+_thread_local = threading.local()
+
+
+def thread_session() -> requests.Session:
+    """Session without login cookies for the current thread, so its connections are reused.
+
+    A requests.Session should not be shared between threads, so each
+    download thread gets its own.
+    """
+    session = getattr(_thread_local, "session", None)
+    if session is None:
+        session = _thread_local.session = new_download_session()
+    return session
+
+
+def find_existing_asset(save_path: Path) -> Optional[Path]:
+    """Return an earlier download of save_path, if there is one.
+
+    A name without an extension gets one from the content type when it is
+    downloaded, so look for that as well.
+    """
+    if save_path.is_file():
+        return save_path
+    if not save_path.suffix:
+        return next(save_path.parent.glob(f"{save_path.name}.*"), None)
     return None
 
 
-def process_markdown_images(md_content: str, author: str, post_slug: str, pbar=None) -> str:
-    """Process markdown content to download images and update references."""
-    image_dir = Path(BASE_IMAGE_DIR) / author / post_slug
+def download_asset(
+    url: str,
+    save_path: Path,
+    expected_type: str,
+    session: Optional[requests.Session] = None,
+    pbar=None,
+    report_errors: bool = True,
+) -> Optional[Path]:
+    """Download url to save_path and return the saved path, or None on failure.
+
+    The body goes to a temporary file that replaces save_path only once the
+    whole download succeeds, so an interrupted run never leaves a partial
+    file that a later run would accept. A response whose content type is
+    not expected_type, such as a login page served with HTTP 200, is
+    rejected.
+    """
+    tmp_path = save_path.with_name(f".{save_path.name}.part")
+    response = None
+    try:
+        response = (session or thread_session()).get(url, stream=True, timeout=DOWNLOAD_TIMEOUT)
+        content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
+        if response.status_code != 200 or not content_type.startswith(f"{expected_type}/"):
+            raise ValueError(f"HTTP {response.status_code}, content type {content_type or 'missing'}")
+        if not save_path.suffix:
+            save_path = save_path.with_name(save_path.name + (mimetypes.guess_extension(content_type) or ""))
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp_path, 'wb') as f:
+            for chunk in response.iter_content(chunk_size=8192):
+                f.write(chunk)
+        os.replace(tmp_path, save_path)
+        return save_path
+    except (requests.RequestException, OSError, ValueError) as e:
+        if report_errors:
+            msg = f"Error downloading {url}: {e}"
+            if pbar:
+                pbar.write(msg)
+            else:
+                print(msg)
+        return None
+    finally:
+        if response is not None:
+            response.close()
+        tmp_path.unlink(missing_ok=True)
+
+
+def fetch_asset(
+    urls: List[str],
+    save_path: Path,
+    expected_type: str,
+    md_dir: Path,
+    session: Optional[requests.Session] = None,
+    pbar=None,
+) -> Optional[str]:
+    """Return the path of a local copy relative to md_dir, downloading it if needed.
+
+    urls are alternative sources for the same asset, tried in order. Only the
+    last failure is reported.
+    """
+    local = find_existing_asset(save_path)
+    for i, url in enumerate(urls):
+        if local is not None:
+            break
+        local = download_asset(
+            url, save_path, expected_type, session, pbar, report_errors=i == len(urls) - 1
+        )
+    if pbar:
+        pbar.update(1)
+    return local.relative_to(md_dir).as_posix() if local else None
+
+
+def process_markdown_images(
+    md_content: str, md_dir, stem: str, pbar=None, executor: Optional[Executor] = None
+) -> str:
+    """Download remote images and point the markdown at the local copies.
+
+    Images are saved under <md_dir>/assets/<stem>/. They can be hosted
+    anywhere, so they are always fetched without credentials. The original
+    behind a Substack CDN URL is tried first for full resolution, then the
+    CDN copy, which outlives originals in buckets that have since closed.
+    An image that cannot be downloaded keeps its remote URL. With an
+    executor, the images are downloaded in parallel.
+    """
+    md_dir = Path(md_dir)
+    asset_dir = md_dir / ASSET_DIR_NAME / stem
     md_content = clean_linked_images(md_content)
 
+    # One download per local file, so parallel downloads never write the same
+    # file; different CDN sizes of one image share a file.
+    url_by_filename = {}
+    for match in IMAGE_LINK_PATTERN.finditer(md_content):
+        url_by_filename.setdefault(asset_filename(match.group(2)), match.group(2))
+
+    def fetch(item):
+        filename, url = item
+        sources = list(dict.fromkeys([resolve_image_url(url), url]))
+        return filename, fetch_asset(sources, asset_dir / filename, "image", md_dir, pbar=pbar)
+
+    local_by_filename = dict((executor.map if executor else map)(fetch, url_by_filename.items()))
+
     def replace_image(match):
-        url = match.group(0).strip('()')
-        resolved_url = resolve_image_url(url)
-        filename = sanitize_image_filename(url)
-        save_path = image_dir / filename
-        if not save_path.exists():
-            download_image(resolved_url, save_path, pbar)
+        prefix, url, suffix = match.groups()
+        return f"{prefix}{local_by_filename[asset_filename(url)] or url}{suffix}"
 
-        rel_path = os.path.relpath(save_path, Path(BASE_MD_DIR) / author)
-        return f"({rel_path})"
+    return IMAGE_LINK_PATTERN.sub(replace_image, md_content)
 
-    pattern = r'\(https://substackcdn\.com/image/fetch/[^\s\)]+\)'
-    return re.sub(pattern, replace_image, md_content)
+
+def process_markdown_videos(md_content: str, md_dir, stem: str, session=None, pbar=None) -> str:
+    """Download Substack-hosted videos and point the markdown at the local copies.
+
+    Videos are saved as <md_dir>/assets/<stem>/<media id>.mp4. session holds
+    the login cookies that videos in paid posts need; the cookie jar sends
+    each cookie only to its own domain, not to the video CDN the download
+    redirects to. A video that cannot be downloaded keeps its remote URL.
+    """
+    md_dir = Path(md_dir)
+    asset_dir = md_dir / ASSET_DIR_NAME / stem
+
+    def replace_video(match):
+        prefix, url, media_id, suffix = match.groups()
+        local = fetch_asset([url], asset_dir / f"{media_id}.mp4", "video", md_dir, session, pbar)
+        return f"{prefix}{local or url}{suffix}"
+
+    return VIDEO_LINK_PATTERN.sub(replace_video, md_content)
+
+
+def rebase_asset_links(md_content: str, md_dir, html_dir) -> str:
+    """Rewrite asset links relative to md_dir so they resolve from html_dir."""
+    prefix = Path(os.path.relpath(Path(md_dir) / ASSET_DIR_NAME, html_dir)).as_posix()
+    return md_content.replace(f"]({ASSET_DIR_NAME}/", f"]({prefix}/")
 
 
 def extract_main_part(url: str) -> str:
@@ -158,13 +310,69 @@ def extract_main_part(url: str) -> str:
     return parts[1] if parts[0] == 'www' else parts[0]
 
 
-def generate_html_file(author_name: str) -> None:
-    """Generates a HTML file for the given author."""
-    if not os.path.exists(BASE_HTML_DIR):
-        os.makedirs(BASE_HTML_DIR)
+def relative_link(path, html_root) -> str:
+    """Link to path from a page in html_root."""
+    return Path(os.path.relpath(path, html_root)).as_posix()
 
-    json_path = os.path.join(JSON_DATA_DIR, f'{author_name}.json')
-    with open(json_path, 'r', encoding='utf-8') as file:
+
+def essays_data_path(html_root: str, writer: str) -> Path:
+    return Path(html_root) / JSON_DATA_DIR / f"{writer}.json"
+
+
+def load_essays_data(html_root: str, writer: str, md_dir: str) -> list:
+    """Load the post metadata behind writer's index page in html_root.
+
+    Older versions kept it in ./data/<writer>.json, with links that only
+    worked from the project folder. That file is migrated on first use: only
+    posts whose markdown is in md_dir are kept, as unrelated publications
+    can share a writer name, and their links are made relative to html_root.
+    """
+    path = essays_data_path(html_root, writer)
+    if path.is_file():
+        return json.loads(path.read_text(encoding="utf-8"))
+    legacy_path = Path(JSON_DATA_DIR) / f"{writer}.json"
+    if not legacy_path.is_file():
+        return []
+
+    migrated, seen = [], set()
+    for entry in json.loads(legacy_path.read_text(encoding="utf-8")):
+        stem = Path(entry.get("file_link", "")).stem
+        md_path = Path(md_dir) / f"{stem}.md"
+        if not stem or stem in seen or not md_path.is_file():
+            continue
+        seen.add(stem)
+        migrated.append({
+            **entry,
+            "file_link": relative_link(md_path, html_root),
+            "html_link": relative_link(Path(html_root) / writer / f"{stem}.html", html_root),
+        })
+    return migrated
+
+
+def save_essays_data(html_root: str, writer: str, md_dir: str, essays_data: list) -> None:
+    """Merge new post metadata into writer's metadata file in html_root."""
+    existing_data = load_essays_data(html_root, writer, md_dir)
+    essays_data = existing_data + [data for data in essays_data if data not in existing_data]
+    path = essays_data_path(html_root, writer)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(essays_data, f, ensure_ascii=False, indent=4)
+
+
+def generate_html_file(author_name: str, html_root: str) -> None:
+    """Generates the index page for the given author in html_root.
+
+    The viewer's CSS and JavaScript are copied next to it, so the folder
+    works on its own wherever it is moved.
+    """
+    html_root = Path(html_root)
+    for viewer_file in VIEWER_FILES:
+        source, dest = PROJECT_DIR / viewer_file, html_root / viewer_file
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.resolve() != source.resolve():
+            shutil.copyfile(source, dest)
+
+    with open(essays_data_path(str(html_root), author_name), 'r', encoding='utf-8') as file:
         essays_data = json.load(file)
 
     embedded_json_data = json.dumps(essays_data, ensure_ascii=False, indent=4)
@@ -178,7 +386,7 @@ def generate_html_file(author_name: str) -> None:
     )
     html_with_author = html_with_data.replace('author_name', author_name)
 
-    html_output_path = os.path.join(BASE_HTML_DIR, f'{author_name}.html')
+    html_output_path = html_root / f'{author_name}.html'
     with open(html_output_path, 'w', encoding='utf-8') as file:
         file.write(html_with_author)
 
@@ -745,6 +953,8 @@ class BaseSubstackScraper(ABC):
         html_save_dir: str,
         download_images: bool = False,
         frontmatter_format: str = "legacy",
+        download_videos: bool = False,
+        download_workers: int = DEFAULT_DOWNLOAD_WORKERS,
     ):
         if frontmatter_format not in ("legacy", "mdx"):
             raise ValueError("frontmatter_format must be 'legacy' or 'mdx'")
@@ -764,6 +974,7 @@ class BaseSubstackScraper(ABC):
         md_save_dir: str = f"{md_save_dir}/{self.writer_name}"
 
         self.md_save_dir: str = md_save_dir
+        self.html_root: str = html_save_dir
         self.html_save_dir: str = f"{html_save_dir}/{self.writer_name}"
 
         if not os.path.exists(md_save_dir):
@@ -774,7 +985,8 @@ class BaseSubstackScraper(ABC):
             print(f"Created html directory {self.html_save_dir}")
 
         self.download_images: bool = download_images
-        self.image_dir = Path(BASE_IMAGE_DIR) / self.writer_name
+        self.download_videos: bool = download_videos
+        self.download_workers: int = download_workers
 
         if self.is_single_post:
             self.post_urls: List[str] = [original_url]
@@ -855,11 +1067,38 @@ class BaseSubstackScraper(ABC):
         return str(soup)
 
     @staticmethod
-    def html_to_md(html_content: str) -> str:
-        """Converts HTML to Markdown."""
+    def convert_native_video_embeds(html_content: str, base_url: str) -> str:
+        """Replaces Substack-hosted video players with links to the video.
+
+        The player is an empty placeholder that the page fills in with
+        JavaScript, so html2text would drop it. The link points at the
+        publication's video endpoint, which redirects to the MP4.
+        """
+        if "VideoEmbedPlayer" not in html_content:
+            return html_content
+        soup = BeautifulSoup(html_content, "html.parser")
+        for embed in soup.select('[data-component-name="VideoEmbedPlayer"][data-media-upload-id]'):
+            media_id = embed["data-media-upload-id"]
+            if not re.fullmatch(r"[\w-]+", media_id):
+                continue
+            link = soup.new_tag("a", href=f"{base_url.rstrip('/')}/api/v1/video/upload/{media_id}/src")
+            link.string = "Video"
+            paragraph = soup.new_tag("p")
+            paragraph.append(link)
+            embed.replace_with(paragraph)
+        return str(soup)
+
+    @staticmethod
+    def html_to_md(html_content: str, base_url: str = "") -> str:
+        """Converts HTML to Markdown.
+
+        base_url is the publication URL, needed to link Substack-hosted videos.
+        """
         if not isinstance(html_content, str):
             raise ValueError("html_content must be a string")
         html_content = BaseSubstackScraper.convert_youtube_embeds(html_content)
+        if base_url:
+            html_content = BaseSubstackScraper.convert_native_video_embeds(html_content, base_url)
         h = html2text.HTML2Text()
         h.ignore_links = False
         h.body_width = 0
@@ -883,16 +1122,17 @@ class BaseSubstackScraper(ABC):
         """Converts Markdown to HTML."""
         return markdown.markdown(md_content, extensions=['extra'])
 
-    def save_to_html_file(self, filepath: str, content: str) -> None:
+    @staticmethod
+    def save_to_html_file(filepath: str, content: str) -> None:
         """Saves HTML content to a file with a link to an external CSS file."""
         if not isinstance(filepath, str):
             raise ValueError("filepath must be a string")
         if not isinstance(content, str):
             raise ValueError("content must be a string")
 
-        html_dir = os.path.dirname(filepath)
-        css_path = os.path.relpath("./assets/css/essay-styles.css", html_dir)
-        css_path = css_path.replace("\\", "/")
+        # Post pages sit in <html root>/<writer>/, and generate_html_file
+        # copies the stylesheet to <html root>/assets/.
+        css_path = "../assets/css/essay-styles.css"
 
         html_content = f"""
             <!DOCTYPE html>
@@ -1040,7 +1280,7 @@ class BaseSubstackScraper(ABC):
         # Content
         content_element = soup.select_one("div.available-content")
         content_html = str(content_element) if content_element else ""
-        md = self.html_to_md(content_html)
+        md = self.html_to_md(content_html, self.base_substack_url)
 
         # Diagnostic: detect extraction failure (missing title or empty content) and dump page
         if not title_found or not content_element:
@@ -1075,24 +1315,19 @@ class BaseSubstackScraper(ABC):
 
     def save_essays_data_to_json(self, essays_data: list) -> None:
         """Saves essays data to a JSON file for a specific author."""
-        data_dir = os.path.join(JSON_DATA_DIR)
-        if not os.path.exists(data_dir):
-            os.makedirs(data_dir)
+        save_essays_data(self.html_root, self.writer_name, self.md_save_dir, essays_data)
 
-        json_path = os.path.join(data_dir, f'{self.writer_name}.json')
-        if os.path.exists(json_path):
-            with open(json_path, 'r', encoding='utf-8') as file:
-                existing_data = json.load(file)
-            essays_data = existing_data + [data for data in essays_data if data not in existing_data]
-        with open(json_path, 'w', encoding='utf-8') as f:
-            json.dump(essays_data, f, ensure_ascii=False, indent=4)
+    def get_download_session(self) -> requests.Session:
+        """Session for downloading videos from the publication."""
+        return new_download_session()
 
     def scrape_posts(self, num_posts_to_scrape: int = 0) -> None:
         """Iterates over all posts and saves them as markdown and html files."""
         essays_data = []
         count = 0
         total = num_posts_to_scrape if num_posts_to_scrape != 0 else len(self.post_urls)
-        with tqdm(total=total, desc="Scraping posts") as pbar:
+        with tqdm(total=total, desc="Scraping posts") as pbar, \
+                ThreadPoolExecutor(max_workers=self.download_workers) as image_pool:
             for url in self.post_urls:
                 try:
                     md_filename = self.get_filename_from_url(url, filetype=".md")
@@ -1120,18 +1355,28 @@ class BaseSubstackScraper(ABC):
                                 break
                             continue
 
+                        stem = Path(md_filename).stem
                         if self.download_images:
-                            total_images = count_images_in_markdown(md)
-                            slug = get_post_slug(url) if is_post_url(url) else url.rstrip('/').split('/')[-1]
                             with tqdm(
-                                total=total_images,
-                                desc=f"Downloading images for {slug}",
+                                total=count_images_in_markdown(md),
+                                desc=f"Downloading images for {stem}",
                                 leave=False,
                             ) as img_pbar:
-                                md = process_markdown_images(md, self.writer_name, slug, img_pbar)
+                                md = process_markdown_images(md, self.md_save_dir, stem, img_pbar, image_pool)
+                        if self.download_videos:
+                            with tqdm(
+                                total=count_videos_in_markdown(md),
+                                desc=f"Downloading videos for {stem}",
+                                leave=False,
+                            ) as video_pbar:
+                                md = process_markdown_videos(
+                                    md, self.md_save_dir, stem, self.get_download_session(), video_pbar
+                                )
 
                         self.save_to_file(md_filepath, md)
-                        html_content = self.md_to_html(md)
+                        html_content = self.md_to_html(
+                            rebase_asset_links(md, self.md_save_dir, self.html_save_dir)
+                        )
                         self.save_to_html_file(html_filepath, html_content)
 
                         essays_data.append({
@@ -1141,8 +1386,8 @@ class BaseSubstackScraper(ABC):
                             "date": date,
                             "cover_image": cover_image,
                             "like_count": like_count,
-                            "file_link": md_filepath,
-                            "html_link": html_filepath
+                            "file_link": relative_link(md_filepath, self.html_root),
+                            "html_link": relative_link(html_filepath, self.html_root)
                         })
                     else:
                         pbar.write(f"File already exists: {md_filepath}")
@@ -1154,7 +1399,7 @@ class BaseSubstackScraper(ABC):
                 if num_posts_to_scrape != 0 and count == num_posts_to_scrape:
                     break
         self.save_essays_data_to_json(essays_data=essays_data)
-        generate_html_file(author_name=self.writer_name)
+        generate_html_file(author_name=self.writer_name, html_root=self.html_root)
 
 
 # =============================================================================
@@ -1169,9 +1414,12 @@ class SubstackScraper(BaseSubstackScraper):
         html_save_dir: str,
         download_images: bool = False,
         frontmatter_format: str = "legacy",
+        download_videos: bool = False,
+        download_workers: int = DEFAULT_DOWNLOAD_WORKERS,
     ):
         super().__init__(
-            base_substack_url, md_save_dir, html_save_dir, download_images, frontmatter_format
+            base_substack_url, md_save_dir, html_save_dir, download_images, frontmatter_format,
+            download_videos=download_videos, download_workers=download_workers,
         )
 
     def get_url_soup(self, url: str, max_attempts: int = 5) -> Optional[BeautifulSoup]:
@@ -1240,6 +1488,8 @@ class PremiumSubstackScraper(BaseSubstackScraper):
         use_persistent_profile: bool = False,
         skip_login: bool = False,
         frontmatter_format: str = "legacy",
+        download_videos: bool = False,
+        download_workers: int = DEFAULT_DOWNLOAD_WORKERS,
     ) -> None:
         """
         Initialize the premium scraper with browser automation.
@@ -1290,7 +1540,8 @@ class PremiumSubstackScraper(BaseSubstackScraper):
             sleep(3)
 
         super().__init__(
-            base_substack_url, md_save_dir, html_save_dir, download_images, frontmatter_format
+            base_substack_url, md_save_dir, html_save_dir, download_images, frontmatter_format,
+            download_videos=download_videos, download_workers=download_workers,
         )
 
     def login(self) -> None:
@@ -1376,6 +1627,21 @@ class PremiumSubstackScraper(BaseSubstackScraper):
 
         raise RuntimeError(f"Failed to fetch page after {max_attempts} attempts: {url}")
     
+    def get_download_session(self) -> requests.Session:
+        """Session carrying the browser's login cookies, for videos in paid posts.
+
+        The browser only exposes cookies for the page it is on, so call this
+        after loading a post. Each cookie keeps its domain, so the jar never
+        sends it to the video CDN that the download redirects to.
+        """
+        session = new_download_session()
+        for cookie in self.driver.get_cookies():
+            if cookie.get("domain"):
+                session.cookies.set(
+                    cookie["name"], cookie["value"], domain=cookie["domain"], path=cookie.get("path", "/")
+                )
+        return session
+
     def __del__(self):
         """Clean up the driver when done."""
         if hasattr(self, 'driver') and self.driver:
@@ -1383,6 +1649,63 @@ class PremiumSubstackScraper(BaseSubstackScraper):
                 self.driver.quit()
             except Exception:
                 pass
+
+
+# =============================================================================
+# UPDATE SAVED POSTS
+# =============================================================================
+
+def update_existing_posts(
+    md_dir: str,
+    html_dir: str,
+    download_images: bool,
+    download_videos: bool,
+    workers: int = DEFAULT_DOWNLOAD_WORKERS,
+) -> None:
+    """Download assets for posts already saved in md_dir and rewrite their links.
+
+    Posts are processed in parallel by up to workers threads. Only the
+    assets are fetched and there is no login, so videos in paid posts may
+    fail. Posts saved before video links were added to the markdown have
+    lost their videos; delete those .md files and scrape again to recover
+    them.
+    """
+    md_paths = sorted(Path(md_dir).glob("*.md"))
+
+    def count_assets(md: str) -> int:
+        return (count_images_in_markdown(md) if download_images else 0) + (
+            count_videos_in_markdown(md) if download_videos else 0
+        )
+
+    def update_post(md_path: Path) -> None:
+        try:
+            original = md_path.read_text(encoding="utf-8")
+            md = original
+            if download_images:
+                md = process_markdown_images(md, md_dir, md_path.stem, pbar)
+            if download_videos:
+                md = process_markdown_videos(md, md_dir, md_path.stem, pbar=pbar)
+
+            if md != original:
+                tmp_path = md_path.with_name(f".{md_path.name}.tmp")
+                tmp_path.write_text(md, encoding="utf-8")
+                os.replace(tmp_path, md_path)
+            html_path = Path(html_dir) / f"{md_path.stem}.html"
+            if md != original or not html_path.exists():
+                html_path.parent.mkdir(parents=True, exist_ok=True)
+                html_content = BaseSubstackScraper.md_to_html(rebase_asset_links(md, md_dir, html_dir))
+                BaseSubstackScraper.save_to_html_file(str(html_path), html_content)
+        except Exception as e:
+            pbar.write(f"Error updating {md_path}: {e}")
+
+    total = sum(count_assets(md_path.read_text(encoding="utf-8")) for md_path in md_paths)
+    with tqdm(total=total, desc="Updating saved posts", unit="asset") as pbar, \
+            ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(update_post, md_paths))
+
+    html_root, writer = str(Path(html_dir).parent), Path(html_dir).name
+    save_essays_data(html_root, writer, md_dir, [])
+    generate_html_file(writer, html_root)
 
 
 # =============================================================================
@@ -1422,7 +1745,8 @@ Examples:
     )
     parser.add_argument(
         "--html-directory", type=str,
-        help="The directory to save scraped HTML posts."
+        help="The directory to save scraped HTML posts. Defaults to --directory, so each page "
+             "sits next to its markdown."
     )
     parser.add_argument(
         "-n", "--number", type=int, default=0,
@@ -1432,6 +1756,21 @@ Examples:
         "--images",
         action="store_true",
         help="Download images and update markdown to use local paths."
+    )
+    parser.add_argument(
+        "--videos",
+        action="store_true",
+        help="Download Substack-hosted videos and update markdown to use local paths."
+    )
+    parser.add_argument(
+        "--update-existing",
+        action="store_true",
+        help="Download assets for posts already saved in the output directory, without "
+             "scraping again. Use with --images, --videos or both."
+    )
+    parser.add_argument(
+        "--workers", type=int, default=DEFAULT_DOWNLOAD_WORKERS,
+        help=f"Number of images to download at the same time (default {DEFAULT_DOWNLOAD_WORKERS})."
     )
     parser.add_argument(
         "--frontmatter", type=str, default="legacy", choices=["legacy", "mdx"],
@@ -1496,7 +1835,24 @@ def main():
         args.directory = BASE_MD_DIR
 
     if args.html_directory is None:
-        args.html_directory = BASE_HTML_DIR
+        args.html_directory = args.directory
+
+    if args.workers < 1:
+        sys.exit("--workers must be at least 1.")
+
+    if args.update_existing:
+        if not (args.images or args.videos):
+            sys.exit("--update-existing needs --images, --videos or both.")
+        if args.premium or args.number:
+            sys.exit("--update-existing works on saved files only, so it cannot be combined with --premium or --number.")
+        writer_name = extract_main_part(args.url or BASE_SUBSTACK_URL)
+        md_dir = os.path.join(args.directory, writer_name)
+        if not os.path.isdir(md_dir):
+            sys.exit(f"No saved posts to update: {md_dir} does not exist.")
+        update_existing_posts(
+            md_dir, os.path.join(args.html_directory, writer_name), args.images, args.videos, args.workers
+        )
+        return
 
     # Determine driver/browser paths based on selected browser
     if args.browser == 'chrome':
@@ -1513,6 +1869,8 @@ def main():
                 md_save_dir=args.directory,
                 html_save_dir=args.html_directory,
                 download_images=args.images,
+                download_videos=args.videos,
+                download_workers=args.workers,
                 browser=args.browser,
                 headless=args.headless,
                 driver_path=driver_path,
@@ -1528,6 +1886,8 @@ def main():
                 md_save_dir=args.directory,
                 html_save_dir=args.html_directory,
                 download_images=args.images,
+                download_videos=args.videos,
+                download_workers=args.workers,
                 frontmatter_format=args.frontmatter,
             )
         scraper.scrape_posts(args.number)
@@ -1540,6 +1900,8 @@ def main():
                 md_save_dir=args.directory,
                 html_save_dir=args.html_directory,
                 download_images=args.images,
+                download_videos=args.videos,
+                download_workers=args.workers,
                 browser=args.browser,
                 headless=args.headless,
                 driver_path=driver_path,
@@ -1555,6 +1917,8 @@ def main():
                 md_save_dir=args.directory,
                 html_save_dir=args.html_directory,
                 download_images=args.images,
+                download_videos=args.videos,
+                download_workers=args.workers,
                 frontmatter_format=args.frontmatter,
             )
         scraper.scrape_posts(num_posts_to_scrape=NUM_POSTS_TO_SCRAPE)

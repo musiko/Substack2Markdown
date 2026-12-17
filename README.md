@@ -10,9 +10,23 @@ installation required! (Works for free Substacks only.)
 
 ![Substack2Markdown Interface](./assets/images/screenshot.png)
 
-Once you run the script, it will create a folder named after the substack in `/substack_md_files`,
-and then begin to scrape the substack URL, converting the blog posts into markdown files. Once all the posts have been
-saved, it will generate an HTML file in `/substack_html_pages` directory that allows you to browse the posts.
+Once you run the script, it will create a folder named after the substack in `/substack_md_files` (or the folder given
+with `--directory`), and then begin to scrape the substack URL, converting the blog posts into markdown and HTML files.
+Once all the posts have been saved, it will generate an HTML page that allows you to browse the posts. Everything for a
+substack stays in one folder, which you can move as a whole:
+
+```
+substack_md_files/
+├── <writer>.html        # browse and sort the posts
+├── assets/              # styles and script for the browse page
+├── data/<writer>.json   # post metadata behind the browse page
+└── <writer>/
+    ├── <post>.md
+    ├── <post>.html
+    └── assets/<post>/   # images and videos, with --images and --videos
+```
+
+To put the HTML pages somewhere else, pass `--html-directory`.
 
 You can either hardcode the substack URL and the number of posts you'd like to save into the top of the file, or 
 specify them as command line arguments.
@@ -23,7 +37,8 @@ specify them as command line arguments.
 - Generates an HTML file to browse Markdown files.
 - Supports free and premium content (with subscription).
 - Supports scraping a single post URL directly (for example, `/p/my-post`).
-- Can download Substack-hosted images locally with `--images`.
+- Can download images locally with `--images`, and Substack-hosted videos with `--videos`.
+- Can add local assets to posts you have already saved with `--update-existing`.
 - The HTML interface allows sorting essays by date or likes.
 
 ## Installation
@@ -93,6 +108,24 @@ To download images locally and rewrite markdown image links:
 ```bash
 python substack_scraper.py --url https://example.substack.com --images
 ```
+
+Images are saved next to the markdown, in `<directory>/<writer>/assets/<post>/`, so the output folder can be moved as a whole. An image that fails to download keeps its remote link. Eight images are downloaded at a time; change this with `--workers`, for example `--workers 4` if Substack starts refusing requests.
+
+To also download Substack-hosted videos as MP4 files (these can be hundreds of MB each):
+
+```bash
+python substack_scraper.py --url https://example.substack.com --images --videos
+```
+
+Without `--videos`, each Substack-hosted video still appears in the markdown as a `[Video](...)` link. YouTube embeds stay as a thumbnail linking to YouTube; `--images` saves the thumbnail locally.
+
+Posts that are already saved are skipped on later runs. To download the assets for them without scraping again, add `--update-existing` and use the same `--url` and `--directory` as before:
+
+```bash
+python substack_scraper.py --url https://example.substack.com --directory /path/to/save/posts --images --update-existing
+```
+
+This rewrites the links in the saved markdown, writes each post's HTML page next to it and rebuilds the browse page. Post metadata saved by older versions in the project's `data/<writer>.json` is copied into the folder. It cannot recover videos in posts saved before video links were added; delete those `.md` files and scrape them again.
 
 To scrape a specific number of posts:
 
